@@ -1,0 +1,15 @@
+work/
+build/
+.codegraph/
+.ai-archive/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+*.cvimodel
+*.onnx
+*.npz
+*.mlir
+*.f32
+*.trace
+.vscode/

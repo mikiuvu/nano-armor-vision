@@ -1,0 +1,36 @@
+{
+  "model_path": "/path/to/infantry_v8n.cvimodel",
+  "library_path": "libcviruntime.so",
+  "width": 640,
+  "height": 480,
+  "fx_px": 520.0,
+  "fy_px": 515.0,
+  "cx_px": 319.5,
+  "cy_px": 239.5,
+  "distortion": [0.0, 0.0, 0.0, 0.0, 0.0],
+  "small_object_points_m": [
+    [-0.0675, 0.0275, 0.0],
+    [-0.0675, -0.0275, 0.0],
+    [0.0675, -0.0275, 0.0],
+    [0.0675, 0.0275, 0.0]
+  ],
+  "large_object_points_m": [
+    [-0.1125, 0.0275, 0.0],
+    [-0.1125, -0.0275, 0.0],
+    [0.1125, -0.0275, 0.0],
+    [0.1125, 0.0275, 0.0]
+  ],
+  "object_points_definition": "placeholder example: armor plate center in project corner order (LB, LT, RT, RB); replace with calibrated camera and physical armor dimensions",
+  "camera_to_body_rotation": [
+    [0.0, 0.0, 1.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, -1.0, 0.0]
+  ],
+  "camera_to_body_translation_m": [0.0, 0.0, 0.0],
+  "allowed_class_ids": [],
+  "my_color": 1,
+  "score_threshold": 0.5,
+  "nms_threshold": 0.2,
+  "pipeline_slots": 1,
+  "defer_decode_until_next_forward": false
+}

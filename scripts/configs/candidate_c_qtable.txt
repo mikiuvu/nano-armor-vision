@@ -1,0 +1,48 @@
+# generated time: 2026-10-24 13:20:38.026323
+# sample number: 64
+# chip: cv181x
+# total layers: 29 (unique list blow)
+# number of shape layers: 0
+# number of pattern layers: 29
+# number of custom layers: 0
+# # part_quant_mode: None
+###
+# ['top.MaxPool', 'top.MaxPool', 'top.MaxPool', 'top.Concat'] (Name: yolo_block) is a subset of the main list. Count: 1
+###
+# op_name   quantize_mode
+# pattern layers
+/model.0/conv/Conv_output_0_Conv BF16
+/model.22/cv4.0/cv4.0.2/Conv_output_0_Conv BF16
+/model.22/Reshape_output_0_Reshape BF16
+/model.22/Concat_output_0_Concat BF16
+/model.22/Slice_output_0_Reshape BF16
+/model.22/Mul_output_0_Mul BF16
+/model.22/Add_output_0_Add BF16
+/model.22/Mul_1_output_0_Mul BF16
+/model.22/Reshape_10_output_0_Reshape BF16
+graph_output_cast_0_Concat BF16
+/model.22/cvcolor.0/cvcolor.0.2/Conv_output_0_Conv BF16
+/model.22/Reshape_3_output_0_Reshape BF16
+/model.22/Concat_1_output_0_Concat BF16
+/model.22/Sigmoid_output_0_Sigmoid BF16
+/model.22/cvarmor.0/cvarmor.0.2/Conv_output_0_Conv BF16
+/model.22/Reshape_6_output_0_Reshape BF16
+/model.22/Concat_2_output_0_Concat BF16
+/model.22/Sigmoid_1_output_0_Sigmoid BF16
+/model.22/cv4.1/cv4.1.2/Conv_output_0_Conv BF16
+/model.22/Reshape_1_output_0_Reshape BF16
+/model.22/cvcolor.1/cvcolor.1.2/Conv_output_0_Conv BF16
+/model.22/Reshape_4_output_0_Reshape BF16
+/model.22/cvarmor.1/cvarmor.1.2/Conv_output_0_Conv BF16
+/model.22/Reshape_7_output_0_Reshape BF16
+/model.22/cv4.2/cv4.2.2/Conv_output_0_Conv BF16
+/model.22/Reshape_2_output_0_Reshape BF16
+/model.22/cvcolor.2/cvcolor.2.2/Conv_output_0_Conv BF16
+/model.22/Reshape_5_output_0_Reshape BF16
+/model.22/cvarmor.2/cvarmor.2.2/Conv_output_0_Conv BF16
+/model.22/Reshape_8_output_0_Reshape BF16
+# shape layers
+# custom layers
+/model.22/cvarmor.0/cvarmor.0.1/conv/Conv_output_0_Conv BF16
+/model.22/cvarmor.0/cvarmor.0.1/act/Sigmoid_output_0_Sigmoid BF16
+/model.22/cvarmor.0/cvarmor.0.1/act/Mul_output_0_Mul BF16

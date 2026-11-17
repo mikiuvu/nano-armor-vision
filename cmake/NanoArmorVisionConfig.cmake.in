@@ -1,0 +1,20 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+if(@NANO_ARMOR_VISION_WITH_PNP@)
+  find_dependency(Eigen3 3.3 REQUIRED NO_MODULE)
+  find_dependency(OpenCV REQUIRED COMPONENTS core calib3d)
+endif()
+
+if(@NANO_ARMOR_VISION_WITH_WORKER@)
+  find_dependency(Threads REQUIRED)
+endif()
+
+if(@NANO_ARMOR_VISION_WITH_JSON@)
+  find_dependency(nlohmann_json 3.10 REQUIRED)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/NanoArmorVisionTargets.cmake")
+
+check_required_components(NanoArmorVision)
