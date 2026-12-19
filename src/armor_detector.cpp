@@ -44,6 +44,9 @@ struct NpuArmorDetector::Impl {
       // RuntimeModel 已把输入 dtype 限定为 fp32/bf16/uint8，这里只做兜底拒绝。
       throw std::runtime_error("unsupported armor input format: " + format);
     }
+    input_height = static_cast<int>(runtime.input().shape[2]);
+    input_width = static_cast<int>(runtime.input().shape[3]);
+    candidate_count = static_cast<int>(runtime.output().shape[2]);
   }
 
   // lease 为 0 表示实例空闲；pending 检查先于任何 runtime 张量访问。
@@ -74,6 +77,9 @@ struct NpuArmorDetector::Impl {
 
   RuntimeModel runtime;  // 已注册模型，多帧复用
   InputType input_type{InputType::kU8};
+  int input_width{kArmorInputWidth};
+  int input_height{kArmorInputHeight};
+  int candidate_count{kArmorCandidateCount};
   std::atomic<std::uint64_t> lease_id_in_use{0};
   std::atomic<std::uint64_t> next_lease_id{1};
 };
@@ -83,6 +89,12 @@ NpuArmorDetector::NpuArmorDetector(const std::string &model_path,
     : impl_(std::make_shared<Impl>(model_path, library_path)) {}
 
 NpuArmorDetector::~NpuArmorDetector() = default;
+
+int NpuArmorDetector::inputWidth() const noexcept { return impl_->input_width; }
+
+int NpuArmorDetector::inputHeight() const noexcept { return impl_->input_height; }
+
+int NpuArmorDetector::candidateCount() const noexcept { return impl_->candidate_count; }
 
 NpuArmorDetector::InferenceToken::InferenceToken(std::shared_ptr<Impl> impl,
                                                  std::uint64_t lease_id,
@@ -121,7 +133,8 @@ NpuArmorDetector::InferenceToken::operator bool() const noexcept {
 NpuArmorInferenceStart NpuArmorDetector::beginInfer(
     const ArmorImage &image, std::size_t rgb_bytes,
     const ArmorDecodeOptions &options,
-    const std::function<void()> &before_forward) {
+    const std::function<void()> &before_forward,
+    const std::function<bool()> &after_preprocess_verify) {
   // pending 检查必须先于任何运行时张量或元数据访问。
   const std::uint64_t lease_id = impl_->AcquireLease();
   struct LeaseGuard {
@@ -157,8 +170,9 @@ NpuArmorInferenceStart NpuArmorDetector::beginInfer(
     return reject("rgb_bytes " + std::to_string(rgb_bytes) + " != " +
                   std::to_string(expected_bytes));
   }
-  if (options.features != kArmorFeatureCount || options.candidates != kArmorCandidateCount) {
-    return reject("armor output requires features=21 and candidates=6300");
+  if (options.features != kArmorFeatureCount || options.candidates != impl_->candidate_count) {
+    return reject("armor output requires features=21 and candidates=" +
+                  std::to_string(impl_->candidate_count));
   }
   const std::size_t output_count = impl_->runtime.output().count;
   if (options.tensor_length != 0 && options.tensor_length != output_count) {
@@ -172,7 +186,7 @@ NpuArmorInferenceStart NpuArmorDetector::beginInfer(
       options.my_color != ArmorSelfColor::kBoth) {
     return reject("unknown armor self color");
   }
-  const ArmorLetterbox box = armorLetterbox(image, kArmorInputWidth, kArmorInputHeight);
+  const ArmorLetterbox box = armorLetterbox(image, impl_->input_width, impl_->input_height);
   if (!box.valid) {
     return reject("invalid letterbox transform");
   }
@@ -197,6 +211,10 @@ NpuArmorInferenceStart NpuArmorDetector::beginInfer(
   const double preprocess_ms = ElapsedMs(preprocess_begin);
   if (!written) {
     throw std::runtime_error("armor input direct write failed");
+  }
+  if (after_preprocess_verify && !after_preprocess_verify()) {
+    start.stage_ms[0] = preprocess_ms;
+    return reject("camera_frame_torn");
   }
 
   if (before_forward) before_forward();
@@ -243,8 +261,10 @@ NpuArmorFrameResult NpuArmorDetector::finishInfer(InferenceToken &&token) {
 
 NpuArmorFrameResult NpuArmorDetector::detect(const ArmorImage &image,
                                              std::size_t rgb_bytes,
-                                             const ArmorDecodeOptions &options) {
-  NpuArmorInferenceStart start = beginInfer(image, rgb_bytes, options);
+                                             const ArmorDecodeOptions &options,
+                                             const std::function<bool()> &after_preprocess_verify) {
+  NpuArmorInferenceStart start =
+      beginInfer(image, rgb_bytes, options, {}, after_preprocess_verify);
   if (!start.token) {
     NpuArmorFrameResult result;
     result.decoded = std::move(start.validation);

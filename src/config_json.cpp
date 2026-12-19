@@ -198,6 +198,37 @@ VisionConfig parseVisionConfig(const nlohmann::json& node) {
     config.decode.nms_threshold = static_cast<float>(requireNumber(node, "nms_threshold"));
   config.decode.my_color = static_cast<ArmorSelfColor>(requireInteger(node, "my_color"));
 
+  if (node.contains("roi_tracker")) {
+    const auto& roi_node = node.at("roi_tracker");
+    if (!roi_node.is_object())
+      throw std::invalid_argument(fieldError("roi_tracker", "must be a JSON object"));
+    if (roi_node.contains("enabled")) {
+      const auto& val = roi_node.at("enabled");
+      if (!val.is_boolean())
+        throw std::invalid_argument(fieldError("roi_tracker.enabled", "must be a boolean"));
+      config.roi_tracker.enabled = val.get<bool>();
+    }
+    if (roi_node.contains("model_path"))
+      config.roi_tracker.model_path = requireString(roi_node, "model_path");
+    if (roi_node.contains("expand_scale"))
+      config.roi_tracker.expand_scale =
+          static_cast<float>(requireNumber(roi_node, "expand_scale"));
+    if (roi_node.contains("min_size_px"))
+      config.roi_tracker.min_size_px = requireInteger(roi_node, "min_size_px");
+    if (roi_node.contains("max_size_px"))
+      config.roi_tracker.max_size_px = requireInteger(roi_node, "max_size_px");
+    if (roi_node.contains("max_misses"))
+      config.roi_tracker.max_misses = requireInteger(roi_node, "max_misses");
+    if (roi_node.contains("full_refresh_frames"))
+      config.roi_tracker.full_refresh_frames = requireInteger(roi_node, "full_refresh_frames");
+    if (roi_node.contains("max_reproj_error_px"))
+      config.roi_tracker.max_reproj_error_px = requireNumber(roi_node, "max_reproj_error_px");
+    if (roi_node.contains("velocity_gain"))
+      config.roi_tracker.velocity_gain = requireNumber(roi_node, "velocity_gain");
+    if (roi_node.contains("max_predict_shift_px"))
+      config.roi_tracker.max_predict_shift_px = requireNumber(roi_node, "max_predict_shift_px");
+  }
+
   bool want_pnp = true;
   if (node.contains("enable_pnp")) {
     const auto& value = node.at("enable_pnp");

@@ -91,19 +91,28 @@ RuntimeTensorInfo SnapshotTensor(const CVI_TENSOR &tensor) {
   return info;
 }
 
-// 输入张量契约：图像模式必须是 1x3x480x640，且元素数与字节数与 dtype 一致。
+// 输入张量契约：必须为 1x3xHxW，H/W 为 32 的正整数倍且不超过 4096，且元素数与字节数与 dtype 一致。
 // 不满足时拒绝运行，避免按错误格式写出或覆盖越界。
-bool CheckArmorInputTensor(const RuntimeTensorInfo &tensor, std::string *error) {
-  const int64_t expected_width = kArmorInputWidth;
-  const int64_t expected_height = kArmorInputHeight;
-  const std::size_t expected_count =
-      static_cast<std::size_t>(expected_width) * expected_height * 3u;
-  if (tensor.shape.size() != 4 || tensor.shape[0] != 1 || tensor.shape[1] != 3 ||
-      tensor.shape[2] != expected_height || tensor.shape[3] != expected_width) {
-    *error = "input shape " + runtimeShapeString(tensor.shape) + " != 1,3," +
-             std::to_string(expected_height) + "," + std::to_string(expected_width);
+bool CheckArmorInputTensor(const RuntimeTensorInfo &tensor, int *expected_candidates,
+                           std::string *error) {
+  if (tensor.shape.size() != 4 || tensor.shape[0] != 1 || tensor.shape[1] != 3) {
+    *error = "input shape " + runtimeShapeString(tensor.shape) + " must be 1,3,H,W";
     return false;
   }
+  const int64_t input_height = tensor.shape[2];
+  const int64_t input_width = tensor.shape[3];
+  const int candidates = (input_width > 0 && input_height > 0 &&
+                          input_width <= 4096 && input_height <= 4096)
+                             ? armorExpectedCandidateCount(static_cast<int>(input_width),
+                                                           static_cast<int>(input_height))
+                             : 0;
+  if (candidates <= 0) {
+    *error = "input shape " + runtimeShapeString(tensor.shape) +
+             " requires H and W to be positive multiples of 32 in [32, 4096]";
+    return false;
+  }
+  const std::size_t expected_count =
+      static_cast<std::size_t>(input_width) * static_cast<std::size_t>(input_height) * 3u;
   if (tensor.count != expected_count) {
     *error = "input count " + std::to_string(tensor.count) + " != " +
              std::to_string(expected_count);
@@ -128,26 +137,30 @@ bool CheckArmorInputTensor(const RuntimeTensorInfo &tensor, std::string *error) 
   }
   // uint8 输入必须是原始 RGB8 平面像素：名称、qscale/zero_point 与像素格式逐项核对。
   if (tensor.format == CVI_FMT_UINT8) {
-    return checkArmorUint8InputContract(tensor.name_present ? tensor.name.c_str() : nullptr,
-                                        tensor.qscale, tensor.zero_point, tensor.pixel_format,
-                                        error);
+    if (!checkArmorUint8InputContract(tensor.name_present ? tensor.name.c_str() : nullptr,
+                                      tensor.qscale, tensor.zero_point, tensor.pixel_format,
+                                      error)) {
+      return false;
+    }
   }
+  *expected_candidates = candidates;
   return true;
 }
 
-// 输出张量契约：v8-21 拼接输出必须是 fp32 的 1x21x6300x1，元素数与字节数与 dtype 一致。
-bool CheckArmorOutputTensor(const RuntimeTensorInfo &tensor, std::string *error) {
+// 输出张量契约：v8-21 拼接输出必须是 fp32 的 1x21xNx1（N 与输入尺寸对应的三尺度网格总数一致）。
+bool CheckArmorOutputTensor(const RuntimeTensorInfo &tensor, int expected_candidates,
+                            std::string *error) {
   const int64_t expected_features = kArmorFeatureCount;
-  const int64_t expected_candidates = kArmorCandidateCount;
   const std::size_t expected_count =
-      static_cast<std::size_t>(expected_features) * expected_candidates;
+      static_cast<std::size_t>(expected_features) * static_cast<std::size_t>(expected_candidates);
   if (tensor.format != CVI_FMT_FP32) {
     *error = "expected fp32 output, got " + runtimeFormatName(tensor.format);
     return false;
   }
   if (tensor.shape.size() != 4 || tensor.shape[0] != 1 || tensor.shape[1] != expected_features ||
       tensor.shape[2] != expected_candidates || tensor.shape[3] != 1) {
-    *error = "output shape " + runtimeShapeString(tensor.shape) + " != 1,21,6300,1";
+    *error = "output shape " + runtimeShapeString(tensor.shape) + " != 1,21," +
+             std::to_string(expected_candidates) + ",1";
     return false;
   }
   if (tensor.count != expected_count) {
@@ -272,11 +285,12 @@ RuntimeModel::RuntimeModel(const std::string &model_path, const std::string &lib
 
     // 装甲模型输入/输出契约在构造期校验：不合格直接失败，调用方无需重复检查。
     std::string contract_error;
-    if (!CheckArmorOutputTensor(impl_->outputs.front(), &contract_error)) {
-      throw std::runtime_error("output tensor contract violated: " + contract_error);
-    }
-    if (!CheckArmorInputTensor(impl_->inputs.front(), &contract_error)) {
+    int expected_candidates = 0;
+    if (!CheckArmorInputTensor(impl_->inputs.front(), &expected_candidates, &contract_error)) {
       throw std::runtime_error("input tensor contract violated: " + contract_error);
+    }
+    if (!CheckArmorOutputTensor(impl_->outputs.front(), expected_candidates, &contract_error)) {
+      throw std::runtime_error("output tensor contract violated: " + contract_error);
     }
   } catch (...) {
     Reset();

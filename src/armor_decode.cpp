@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 #if defined(NANO_ARMOR_VISION_C906_RVV07)
 #include <riscv_vector.h>
@@ -20,6 +21,24 @@
 
 namespace nano_armor_vision {
 
+int armorExpectedCandidateCount(int input_width, int input_height) {
+  if (input_width < 32 || input_height < 32 || input_width > 4096 || input_height > 4096 ||
+      (input_width % 32) != 0 || (input_height % 32) != 0) {
+    return 0;
+  }
+  const int64_t w8 = input_width / 8;
+  const int64_t h8 = input_height / 8;
+  const int64_t w16 = input_width / 16;
+  const int64_t h16 = input_height / 16;
+  const int64_t w32 = input_width / 32;
+  const int64_t h32 = input_height / 32;
+  const int64_t total = w8 * h8 + w16 * h16 + w32 * h32;
+  if (total <= 0 || total > std::numeric_limits<int>::max()) {
+    return 0;
+  }
+  return static_cast<int>(total);
+}
+
 const std::array<const char *, kArmorClassCount> kArmorClassNames{
     "哨兵", "英雄", "工程", "3号步兵", "4号步兵", "5号步兵", "前哨站",
     "基地（底部）", "基地（顶部）"};
@@ -29,30 +48,83 @@ const std::array<const char *, kArmorColorCount> kArmorColorNames{
 
 namespace {
 
-// 双线性采样；源坐标越界时钳制到边缘像素。
-void sampleBilinear(const ArmorImage &image, double x, double y, uint8_t *rgb) {
-  const int max_x = image.width - 1;
-  const int max_y = image.height - 1;
+// 解析图像的有效裁剪区域；roi 全零代表整图，任一字段非零时须完整落在原图范围内。
+bool resolveArmorRoi(const ArmorImage &image, ArmorRoiRect *roi) {
+  if (roi == nullptr || image.width <= 0 || image.height <= 0) {
+    return false;
+  }
+  if (image.roi.x == 0 && image.roi.y == 0 && image.roi.width == 0 && image.roi.height == 0) {
+    *roi = ArmorRoiRect{0, 0, image.width, image.height};
+    return true;
+  }
+  if (image.roi.x < 0 || image.roi.y < 0 || image.roi.width <= 0 || image.roi.height <= 0) {
+    return false;
+  }
+  const int64_t right = static_cast<int64_t>(image.roi.x) + static_cast<int64_t>(image.roi.width);
+  const int64_t bottom = static_cast<int64_t>(image.roi.y) + static_cast<int64_t>(image.roi.height);
+  if (right > static_cast<int64_t>(image.width) || bottom > static_cast<int64_t>(image.height)) {
+    return false;
+  }
+  *roi = image.roi;
+  return true;
+}
+
+bool validateImageAndBox(const ArmorImage &image, const ArmorLetterbox &box, ArmorRoiRect *roi) {
+  if (image.rgb == nullptr || !box.valid || box.input_width <= 0 || box.input_height <= 0) {
+    return false;
+  }
+  if (!resolveArmorRoi(image, roi)) {
+    return false;
+  }
+  return roi->x == box.roi_x && roi->y == box.roi_y &&
+         roi->width == box.origin_width && roi->height == box.origin_height;
+}
+
+// 双线性采样；源坐标在 ROI 局部坐标系下越界时钳制到 ROI 边缘像素，与手工裁图后缩放逐字节一致。
+void sampleBilinear(const ArmorImage &image, const ArmorRoiRect &roi,
+                    double x, double y, uint8_t *rgb) {
+  const int max_x = roi.width - 1;
+  const int max_y = roi.height - 1;
   const double clamped_x = std::min(std::max(x, 0.0), static_cast<double>(max_x));
   const double clamped_y = std::min(std::max(y, 0.0), static_cast<double>(max_y));
   const int x0 = static_cast<int>(std::floor(clamped_x));
   const int y0 = static_cast<int>(std::floor(clamped_y));
   const int x1 = std::min(x0 + 1, max_x);
   const int y1 = std::min(y0 + 1, max_y);
+  const int sx0 = roi.x + x0;
+  const int sx1 = roi.x + x1;
+  const int sy0 = roi.y + y0;
+  const int sy1 = roi.y + y1;
   const double fx = clamped_x - x0;
   const double fy = clamped_y - y0;
   const double weights[4] = {(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy),
                              (1.0 - fx) * fy, fx * fy};
-  const size_t offsets[4] = {
-      (static_cast<size_t>(y0) * image.width + x0) * 3,
-      (static_cast<size_t>(y0) * image.width + x1) * 3,
-      (static_cast<size_t>(y1) * image.width + x0) * 3,
-      (static_cast<size_t>(y1) * image.width + x1) * 3};
-  for (int channel = 0; channel < 3; ++channel) {
-    double value = 0.0;
-    for (int corner = 0; corner < 4; ++corner)
-      value += weights[corner] * image.rgb[offsets[corner] + channel];
-    rgb[channel] = static_cast<uint8_t>(std::lround(std::min(std::max(value, 0.0), 255.0)));
+  if (image.layout == ArmorPixelLayout::kRgbPlanar) {
+    const size_t src_plane = static_cast<size_t>(image.width) * image.height;
+    const size_t offsets[4] = {
+        static_cast<size_t>(sy0) * image.width + sx0,
+        static_cast<size_t>(sy0) * image.width + sx1,
+        static_cast<size_t>(sy1) * image.width + sx0,
+        static_cast<size_t>(sy1) * image.width + sx1};
+    for (int channel = 0; channel < 3; ++channel) {
+      const uint8_t *plane_ptr = image.rgb + static_cast<size_t>(channel) * src_plane;
+      double value = 0.0;
+      for (int corner = 0; corner < 4; ++corner)
+        value += weights[corner] * plane_ptr[offsets[corner]];
+      rgb[channel] = static_cast<uint8_t>(std::lround(std::min(std::max(value, 0.0), 255.0)));
+    }
+  } else {
+    const size_t offsets[4] = {
+        (static_cast<size_t>(sy0) * image.width + sx0) * 3,
+        (static_cast<size_t>(sy0) * image.width + sx1) * 3,
+        (static_cast<size_t>(sy1) * image.width + sx0) * 3,
+        (static_cast<size_t>(sy1) * image.width + sx1) * 3};
+    for (int channel = 0; channel < 3; ++channel) {
+      double value = 0.0;
+      for (int corner = 0; corner < 4; ++corner)
+        value += weights[corner] * image.rgb[offsets[corner] + channel];
+      rgb[channel] = static_cast<uint8_t>(std::lround(std::min(std::max(value, 0.0), 255.0)));
+    }
   }
 }
 
@@ -124,14 +196,26 @@ void StoreBf16RgbRvv(const std::uint8_t *source, std::uint16_t *red,
   }
 }
 
-// 仅处理完整 unscaled 图像。resize、padding、非 16B 对齐及异常输入都返回
-// false，由现有通用实现保持原语义。
+// 连续三平面 RGB 直接单流顺序读并查 LUT 写 BF16，省去三通道解交错与三路分散写。
+void StoreBf16PlanarRvv(const std::uint8_t *source, std::uint16_t *destination,
+                        std::size_t count, const std::uint16_t *lut) {
+  for (std::size_t index = 0; index < count;) {
+    const word_type vl = vsetvl_e8m2(static_cast<word_type>(count - index));
+    const vuint8m2_t samples = vle8_v_u8m2(source + index, vl);
+    StoreBf16ValuesRvv(samples, destination + index, vl, lut);
+    index += static_cast<std::size_t>(vl);
+  }
+}
+
+// 处理无缩放无填充的整图或 ROI 子图（包括 1:1 平面 ROI 裁切）。不满足对齐或需要缩放/填充时
+// 返回 false，回退到通用实现。
 bool writeArmorInputRgbBf16RvvUnscaled(const ArmorImage &image,
+                                      const ArmorRoiRect &roi,
                                       const ArmorLetterbox &box,
                                       std::uint16_t *out) {
   if (image.rgb == nullptr || image.width <= 0 || image.height <= 0 ||
-      box.resized_width != image.width ||
-      box.resized_height != image.height ||
+      box.resized_width != roi.width ||
+      box.resized_height != roi.height ||
       box.resized_width != box.input_width ||
       box.resized_height != box.input_height || box.pad_x != 0 || box.pad_y != 0) {
     return false;
@@ -139,8 +223,46 @@ bool writeArmorInputRgbBf16RvvUnscaled(const ArmorImage &image,
 
   const std::size_t plane =
       static_cast<std::size_t>(box.input_width) * box.input_height;
+  const std::uint16_t *lut = armorBf16InputLut().data();
+  const bool full_image =
+      roi.x == 0 && roi.y == 0 && roi.width == image.width && roi.height == image.height;
+  if (image.layout == ArmorPixelLayout::kRgbPlanar) {
+    // vle8 为单字节元素连续加载，无 16 字节地址对齐约束；仅校验 BF16 输出与查表基址对齐。
+    if (!Aligned16(out) || !Aligned16(lut)) {
+      return false;
+    }
+    if (full_image) {
+      StoreBf16PlanarRvv(image.rgb, out, plane * 3, lut);
+      return true;
+    }
+    const bool dst_rows_aligned =
+        box.input_height == 1 ||
+        (static_cast<std::size_t>(box.input_width) * sizeof(std::uint16_t)) %
+                kBf16RvvAlignment ==
+            0;
+    const bool planes_aligned =
+        (plane * sizeof(std::uint16_t)) % kBf16RvvAlignment == 0;
+    if (!dst_rows_aligned || !planes_aligned) {
+      return false;
+    }
+    const std::size_t src_plane = static_cast<std::size_t>(image.width) * image.height;
+    for (int channel = 0; channel < 3; ++channel) {
+      const std::uint8_t *src_ch = image.rgb + static_cast<std::size_t>(channel) * src_plane;
+      std::uint16_t *dst_ch = out + static_cast<std::size_t>(channel) * plane;
+      for (int y = 0; y < box.resized_height; ++y) {
+        const std::uint8_t *src_row =
+            src_ch + static_cast<std::size_t>(roi.y + y) * image.width + roi.x;
+        std::uint16_t *dst_row = dst_ch + static_cast<std::size_t>(y) * box.input_width;
+        StoreBf16PlanarRvv(src_row, dst_row, static_cast<std::size_t>(box.resized_width), lut);
+      }
+    }
+    return true;
+  }
+
+  const std::uint8_t *roi_origin =
+      image.rgb + (static_cast<std::size_t>(roi.y) * image.width + roi.x) * 3;
   const bool source_rows_aligned =
-      image.height == 1 ||
+      box.resized_height == 1 ||
       (static_cast<std::size_t>(image.width) * 3) % kBf16RvvAlignment == 0;
   const bool destination_rows_aligned =
       box.input_height == 1 ||
@@ -149,15 +271,14 @@ bool writeArmorInputRgbBf16RvvUnscaled(const ArmorImage &image,
           0;
   const bool planes_aligned =
       (plane * sizeof(std::uint16_t)) % kBf16RvvAlignment == 0;
-  const std::uint16_t *lut = armorBf16InputLut().data();
   if (!source_rows_aligned || !destination_rows_aligned || !planes_aligned ||
-      !Aligned16(image.rgb) || !Aligned16(out) || !Aligned16(lut)) {
+      !Aligned16(roi_origin) || !Aligned16(out) || !Aligned16(lut)) {
     return false;
   }
 
   for (int y = 0; y < box.resized_height; ++y) {
     const std::uint8_t *source_row =
-        image.rgb + static_cast<std::size_t>(y) * image.width * 3;
+        roi_origin + static_cast<std::size_t>(y) * image.width * 3;
     const std::size_t target_row =
         static_cast<std::size_t>(y) * box.input_width;
     StoreBf16RgbRvv(source_row, out + target_row,
@@ -174,18 +295,53 @@ bool writeArmorInputRgbBf16RvvUnscaled(const ArmorImage &image,
  *       124 再复制，其余情况走双线性通用路径。三种元素类型共用同一几何语义。
  */
 template <typename Traits>
-void writeLetterboxRgbTo(const ArmorImage &image, const ArmorLetterbox &box,
-                         typename Traits::Type *out) {
+void writeLetterboxRgbTo(const ArmorImage &image, const ArmorRoiRect &roi,
+                         const ArmorLetterbox &box, typename Traits::Type *out) {
   const size_t plane = static_cast<size_t>(box.input_width) * box.input_height;
   const typename Traits::Context context = Traits::Prepare();
   const bool unscaled =
-      box.resized_width == image.width && box.resized_height == image.height;
+      box.resized_width == roi.width && box.resized_height == roi.height;
   if (unscaled) {
+    const bool full_image =
+        roi.x == 0 && roi.y == 0 && roi.width == image.width && roi.height == image.height;
+    const bool full_cover =
+        box.resized_width == box.input_width && box.resized_height == box.input_height &&
+        box.pad_x == 0 && box.pad_y == 0;
     // 复制区未覆盖整个输出时都要先填 124；居中取整后 pad 可能为 0，但右/下仍余 1 像素。
     if (box.resized_width != box.input_width || box.resized_height != box.input_height)
       std::fill(out, out + plane * 3, Traits::Fill(context));
+    if (image.layout == ArmorPixelLayout::kRgbPlanar) {
+      if (full_image && full_cover) {
+        if constexpr (std::is_same_v<typename Traits::Type, uint8_t>) {
+          std::memcpy(out, image.rgb, plane * 3);
+        } else {
+          const size_t total = plane * 3;
+          for (size_t i = 0; i < total; ++i) out[i] = Traits::From(context, image.rgb[i]);
+        }
+        return;
+      }
+      const size_t src_plane = static_cast<size_t>(image.width) * image.height;
+      for (int channel = 0; channel < 3; ++channel) {
+        const uint8_t *src_ch = image.rgb + static_cast<size_t>(channel) * src_plane;
+        typename Traits::Type *dst_ch = out + static_cast<size_t>(channel) * plane;
+        for (int y = 0; y < box.resized_height; ++y) {
+          const uint8_t *source_row =
+              src_ch + static_cast<size_t>(roi.y + y) * image.width + roi.x;
+          typename Traits::Type *target_row =
+              dst_ch + static_cast<size_t>(y + box.pad_y) * box.input_width + box.pad_x;
+          if constexpr (std::is_same_v<typename Traits::Type, uint8_t>) {
+            std::memcpy(target_row, source_row, static_cast<size_t>(box.resized_width));
+          } else {
+            for (int x = 0; x < box.resized_width; ++x)
+              target_row[x] = Traits::From(context, source_row[x]);
+          }
+        }
+      }
+      return;
+    }
     for (int y = 0; y < box.resized_height; ++y) {
-      const uint8_t *source_row = image.rgb + static_cast<size_t>(y) * image.width * 3;
+      const uint8_t *source_row =
+          image.rgb + (static_cast<size_t>(roi.y + y) * image.width + roi.x) * 3;
       const size_t target_row =
           static_cast<size_t>(y + box.pad_y) * box.input_width + box.pad_x;
       for (int x = 0; x < box.resized_width; ++x) {
@@ -198,14 +354,14 @@ void writeLetterboxRgbTo(const ArmorImage &image, const ArmorLetterbox &box,
   }
 
   std::fill(out, out + plane * 3, Traits::Fill(context));
-  const double scale_x = static_cast<double>(image.width) / box.resized_width;
-  const double scale_y = static_cast<double>(image.height) / box.resized_height;
+  const double scale_x = static_cast<double>(roi.width) / box.resized_width;
+  const double scale_y = static_cast<double>(roi.height) / box.resized_height;
   uint8_t rgb[3];
   for (int y = 0; y < box.resized_height; ++y) {
     const size_t target_row =
         static_cast<size_t>(y + box.pad_y) * box.input_width + box.pad_x;
     for (int x = 0; x < box.resized_width; ++x) {
-      sampleBilinear(image, (x + 0.5) * scale_x - 0.5, (y + 0.5) * scale_y - 0.5, rgb);
+      sampleBilinear(image, roi, (x + 0.5) * scale_x - 0.5, (y + 0.5) * scale_y - 0.5, rgb);
       out[target_row + x] = Traits::From(context, rgb[0]);
       out[plane + target_row + x] = Traits::From(context, rgb[1]);
       out[2 * plane + target_row + x] = Traits::From(context, rgb[2]);
@@ -218,12 +374,12 @@ void writeLetterboxRgbTo(const ArmorImage &image, const ArmorLetterbox &box,
  * @note 只在长度变化时扩容，稳态下每帧不重新分配。
  */
 template <typename Traits>
-bool writeLetterboxRgb(const ArmorImage &image, const ArmorLetterbox &box,
-                       std::vector<typename Traits::Type> *out) {
+bool writeLetterboxRgb(const ArmorImage &image, const ArmorRoiRect &roi,
+                       const ArmorLetterbox &box, std::vector<typename Traits::Type> *out) {
   const size_t plane = static_cast<size_t>(box.input_width) * box.input_height;
   if (out->size() != plane * 3)
     out->resize(plane * 3);
-  writeLetterboxRgbTo<Traits>(image, box, out->data());
+  writeLetterboxRgbTo<Traits>(image, roi, box, out->data());
   return true;
 }
 
@@ -278,9 +434,9 @@ std::vector<int> armorNms(const std::vector<ArmorDetection> &detections,
 
 void ArmorLetterbox::toOriginal(float x, float y, float *out_x, float *out_y) const {
   if (out_x != nullptr)
-    *out_x = (x - static_cast<float>(pad_x)) / scale;
+    *out_x = (x - static_cast<float>(pad_x)) / scale + static_cast<float>(roi_x);
   if (out_y != nullptr)
-    *out_y = (y - static_cast<float>(pad_y)) / scale;
+    *out_y = (y - static_cast<float>(pad_y)) / scale + static_cast<float>(roi_y);
 }
 
 ArmorLetterbox armorLetterbox(const ArmorImage &image, int input_width, int input_height) {
@@ -289,16 +445,22 @@ ArmorLetterbox armorLetterbox(const ArmorImage &image, int input_width, int inpu
   box.origin_height = image.height;
   box.input_width = input_width;
   box.input_height = input_height;
-  if (image.rgb == nullptr || image.width <= 0 || image.height <= 0 ||
-      input_width <= 0 || input_height <= 0)
+  ArmorRoiRect roi{};
+  if (image.rgb == nullptr || input_width <= 0 || input_height <= 0 ||
+      !resolveArmorRoi(image, &roi))
     return box;
 
-  const float scale = std::min(static_cast<float>(input_height) / image.height,
-                               static_cast<float>(input_width) / image.width);
+  box.origin_width = roi.width;
+  box.origin_height = roi.height;
+  box.roi_x = roi.x;
+  box.roi_y = roi.y;
+
+  const float scale = std::min(static_cast<float>(input_height) / roi.height,
+                               static_cast<float>(input_width) / roi.width);
   const int resized_width =
-      std::min(input_width, static_cast<int>(std::round(image.width * scale)));
+      std::min(input_width, static_cast<int>(std::round(roi.width * scale)));
   const int resized_height =
-      std::min(input_height, static_cast<int>(std::round(image.height * scale)));
+      std::min(input_height, static_cast<int>(std::round(roi.height * scale)));
   if (resized_width == 0 || resized_height == 0)
     return box;
 
@@ -313,16 +475,18 @@ ArmorLetterbox armorLetterbox(const ArmorImage &image, int input_width, int inpu
 
 bool writeArmorInputRgbU8(const ArmorImage &image, const ArmorLetterbox &box,
                           std::vector<uint8_t> *out) {
-  if (out == nullptr || image.rgb == nullptr || !box.valid)
+  ArmorRoiRect roi{};
+  if (out == nullptr || !validateImageAndBox(image, box, &roi))
     return false;
-  return writeLetterboxRgb<U8Traits>(image, box, out);
+  return writeLetterboxRgb<U8Traits>(image, roi, box, out);
 }
 
 bool writeArmorInputRgbFloat(const ArmorImage &image, const ArmorLetterbox &box,
                              std::vector<float> *out) {
-  if (out == nullptr || image.rgb == nullptr || !box.valid)
+  ArmorRoiRect roi{};
+  if (out == nullptr || !validateImageAndBox(image, box, &roi))
     return false;
-  return writeLetterboxRgb<FloatTraits>(image, box, out);
+  return writeLetterboxRgb<FloatTraits>(image, roi, box, out);
 }
 
 const std::array<uint16_t, 256> &armorBf16InputLut() {
@@ -342,7 +506,8 @@ const std::array<uint16_t, 256> &armorBf16InputLut() {
 
 bool writeArmorInputRgbBf16(const ArmorImage &image, const ArmorLetterbox &box,
                             std::vector<uint16_t> *out) {
-  if (out == nullptr || image.rgb == nullptr || !box.valid)
+  ArmorRoiRect roi{};
+  if (out == nullptr || !validateImageAndBox(image, box, &roi))
     return false;
   const std::size_t plane =
       static_cast<std::size_t>(box.input_width) * box.input_height;
@@ -379,41 +544,44 @@ bool checkArmorUint8InputContract(const char *name, float qscale, int zero_point
 
 bool writeArmorInputRgbU8To(const ArmorImage &image, const ArmorLetterbox &box, uint8_t *out,
                             std::size_t capacity) {
-  if (out == nullptr || image.rgb == nullptr || !box.valid)
+  ArmorRoiRect roi{};
+  if (out == nullptr || !validateImageAndBox(image, box, &roi))
     return false;
   const std::size_t required =
       static_cast<std::size_t>(box.input_width) * box.input_height * 3;
   if (capacity < required)
     return false;
-  writeLetterboxRgbTo<U8Traits>(image, box, out);
+  writeLetterboxRgbTo<U8Traits>(image, roi, box, out);
   return true;
 }
 
 bool writeArmorInputRgbFloatTo(const ArmorImage &image, const ArmorLetterbox &box, float *out,
                                std::size_t capacity) {
-  if (out == nullptr || image.rgb == nullptr || !box.valid)
+  ArmorRoiRect roi{};
+  if (out == nullptr || !validateImageAndBox(image, box, &roi))
     return false;
   const std::size_t required =
       static_cast<std::size_t>(box.input_width) * box.input_height * 3;
   if (capacity < required)
     return false;
-  writeLetterboxRgbTo<FloatTraits>(image, box, out);
+  writeLetterboxRgbTo<FloatTraits>(image, roi, box, out);
   return true;
 }
 
 bool writeArmorInputRgbBf16To(const ArmorImage &image, const ArmorLetterbox &box,
                               uint16_t *out, std::size_t capacity) {
-  if (out == nullptr || image.rgb == nullptr || !box.valid)
+  ArmorRoiRect roi{};
+  if (out == nullptr || !validateImageAndBox(image, box, &roi))
     return false;
   const std::size_t required =
       static_cast<std::size_t>(box.input_width) * box.input_height * 3;
   if (capacity < required)
     return false;
 #if defined(NANO_ARMOR_VISION_C906_RVV07)
-  if (writeArmorInputRgbBf16RvvUnscaled(image, box, out))
+  if (writeArmorInputRgbBf16RvvUnscaled(image, roi, box, out))
     return true;
 #endif
-  writeLetterboxRgbTo<Bf16Traits>(image, box, out);
+  writeLetterboxRgbTo<Bf16Traits>(image, roi, box, out);
   return true;
 }
 
@@ -526,11 +694,13 @@ void appendArmorCandidate(const float *tensor, const ArmorDecodeOptions &options
   if (!finite)
     return;
 
-  // 与上游一致：任一关键点落在原图范围外即丢弃该检测。
+  // 与上游一致：任一关键点落在有效输入区域（整图或 ROI）范围外即丢弃该检测。
+  const float min_x = static_cast<float>(box.roi_x);
+  const float min_y = static_cast<float>(box.roi_y);
+  const float max_x = static_cast<float>(box.roi_x + box.origin_width);
+  const float max_y = static_cast<float>(box.roi_y + box.origin_height);
   for (const ArmorPoint &point : detection.points) {
-    if (point.x < 0.0f || point.y < 0.0f ||
-        point.x > static_cast<float>(box.origin_width) ||
-        point.y > static_cast<float>(box.origin_height))
+    if (point.x < min_x || point.y < min_y || point.x > max_x || point.y > max_y)
       return;
   }
 

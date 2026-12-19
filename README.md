@@ -4,9 +4,9 @@
 
 ## 模块结构
 
-- `NanoArmorVision::core`：P6 PPM 严格读取、letterbox 预处理（`uint8` / `fp32` / 截断规则 `bf16` LUT 与可选 C906 RVV 0.7 加速）、v8-21 解码与 IoU NMS、`dlopen` 运行时 RAII（`RuntimeModel`）、单模型常驻检测器（`NpuArmorDetector` 与 `InferenceToken`）。仅依赖 C++17 标准库、`${CMAKE_DL_LIBS}` 与外部 CVI 运行时头文件。
-- `NanoArmorVision::pnp`（`NANO_ARMOR_VISION_WITH_PNP=ON`）：显式相机标定与外参校验、按置信度筛选候选、基于 OpenCV IPPE 的四角点 PnP（`solveArmorCorners`、`selectArmorPose`）。依赖 `Eigen3` 与 `OpenCV`（`core`、`calib3d`）。
-- `NanoArmorVision::worker`（`NANO_ARMOR_VISION_WITH_WORKER=ON`）：异步 `VisionWorker`，支持单槽（`pipeline_slots=1`）与双槽（`pipeline_slots=2`）推理/解码分离、最新待处理帧替换、曝光时效过滤及默认关闭的 `defer_decode_until_next_forward` 调度。
+- `NanoArmorVision::core`：P6 PPM 严格读取、letterbox 预处理（支持交错 `kRgbPacked` 与连续三平面 `kRgbPlanar` 布局、`ArmorRoiRect` 零拷贝子矩形裁剪与任意 32 倍数输入分辨率，输出 `uint8` / `fp32` / 截断规则 `bf16` LUT 与可选 C906 RVV 0.7 加速）、v8-21 解码与 IoU NMS、`dlopen` 运行时 RAII（`RuntimeModel`）、单模型常驻检测器（`NpuArmorDetector` 与 `InferenceToken`，支持预处理后一致性校验回调）。仅依赖 C++17 标准库、`${CMAKE_DL_LIBS}` 与外部 CVI 运行时头文件。
+- `NanoArmorVision::pnp`（`NANO_ARMOR_VISION_WITH_PNP=ON`）：显式相机标定与外参校验、按置信度筛选候选、解析 Eigen 平面 IPPE 四角点 PnP（退化数值情形回退 OpenCV IPPE，`solveArmorCorners`、`selectArmorPose`）。依赖 `Eigen3` 与 `OpenCV`（`core`、`calib3d`）。
+- `NanoArmorVision::worker`（`NANO_ARMOR_VISION_WITH_WORKER=ON`）：异步 `VisionWorker`，支持单槽（`pipeline_slots=1`）与双槽（`pipeline_slots=2`）推理/解码分离、外部零拷贝帧直读（`ArmorDirectFrame` 与 Seqlock 撕裂检测）、完成事件唤醒（`waitForCompleted` / `readyForSubmit` / `wakeWaiters`）、可选双模型锁定态动态 ROI 跟踪（`roi_tracker`：全图搜索 + 锁定态小分辨率 ROI 模型与周期全图复核）、最新待处理帧替换、曝光时效过滤及默认关闭的 `defer_decode_until_next_forward` 调度。
 - `NanoArmorVision::json`（`NANO_ARMOR_VISION_WITH_JSON=ON`）：基于 `nlohmann_json` 的配置解析与校验（`parseDecodeOptions`、`parseCalibrationConfig`、`parseVisionConfig`、`loadVisionConfigFile`）。
 
 ## 依赖环境
@@ -191,10 +191,10 @@ target_link_libraries(your_target PRIVATE NanoArmorVision::nano_armor_vision)
 
 ## 接口与默认契约
 
-- 预处理输入契约：`1x3x480x640` RGB NCHW（`uint8` 原始输入校验张量名 `images_raw`、`qscale=1`、`zero_point=0` 与 `CVI_NN_PIXEL_RGB_PLANAR=2`；`bf16` 使用 `float(v)/255` 高 16 位截断 LUT；`fp32` 归一化到 `[0, 1]`）。
+- 预处理输入契约：`1x3xHxW` RGB NCHW（`H/W` 为 32 的正整数倍且 `<= 4096`，输出候选总数须匹配三尺度网格之和，如 `640x480 -> 6300`、`256x256 -> 1344`、`192x192 -> 756`），支持 `ArmorPixelLayout::kRgbPacked`（HWC）、`ArmorPixelLayout::kRgbPlanar`（CHW）与 `ArmorRoiRect` 零拷贝裁切，输出逐字节一致（`uint8` 原始输入校验张量名 `images_raw`、`qscale=1`、`zero_point=0` 与 `CVI_NN_PIXEL_RGB_PLANAR=2`；`bf16` 使用 `float(v)/255` 高 16 位截断 LUT，平面整图及 1:1 平面 ROI 裁切在 C906 RVV 0.7 下均走顺序 `vle8` 查表；`fp32` 归一化到 `[0, 1]`）。`scripts/convert_armor_model.py` 支持 `--input-width` / `--input-height` 导出小分辨率 ROI 模型。
 - P6 PPM 解析与元数据：首行 `P6`、整数宽高 `1..4096`、`maxval=255`，`255` 后仅消费单个分隔符（或一组 CRLF）；可选 `#` 头注释支持 `frame_seq=<u64>` 与 `timestamp_us=<u64>`。
 - 解码默认阈值：`score_threshold = 0.5`、`nms_threshold = 0.2`，输出角点按左上/左下/右下/右上还原到原图，`armorPlateCornersInProjectOrder` 按 `{1, 0, 3, 2}` 映射为左下/左上/右上/右下项目角点顺序送入 IPPE PnP。
-- 异步工作器默认调度：`pipeline_slots = 1`，`defer_decode_until_next_forward = false`（仅 `pipeline_slots = 2` 时允许开启）。
+- 异步工作器默认调度：`pipeline_slots = 1`，`defer_decode_until_next_forward = false`（仅 `pipeline_slots = 2` 时允许开启），`roi_tracker.enabled = false`（启用时须配合 `pipeline_slots = 1` 并提供小分辨率 `roi_tracker.model_path`）；当调用方通过 `ArmorDirectFrame` 直读共享内存且校验失败时，工作线程返回瞬态错误 `camera_frame_torn` 且不打断当前 ROI 锁定态。
 
 ## 许可与声明
 

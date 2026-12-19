@@ -10,10 +10,12 @@
 
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace {
@@ -228,6 +230,166 @@ void checkRejections() {
   expectNoValidSolution("displaced_pixel", displaced, config);
 }
 
+ArmorCornerPnpResult solveReferenceOpenCv(const std::array<Eigen::Vector3d, 4>& object_points,
+                                          const std::array<Eigen::Vector2d, 4>& pixels,
+                                          const std::array<double, 5>& distortion) {
+  ArmorCornerPnpResult result;
+  std::array<cv::Point3d, 4> model_storage;
+  std::array<cv::Point2d, 4> pixel_storage;
+  for (std::size_t k = 0; k < 4; ++k) {
+    model_storage[k] =
+        cv::Point3d(object_points[k].x(), object_points[k].y(), object_points[k].z());
+    pixel_storage[k] = cv::Point2d(pixels[k].x(), pixels[k].y());
+  }
+  const cv::Mat model(4, 1, CV_64FC3, model_storage.data());
+  const cv::Mat image(4, 1, CV_64FC2, pixel_storage.data());
+  const cv::Matx<double, 1, 5> dist(distortion[0], distortion[1], distortion[2], distortion[3],
+                                    distortion[4]);
+  std::vector<cv::Mat> rotations;
+  std::vector<cv::Mat> translations;
+  cv::solvePnPGeneric(model, image, cameraMatrix(), dist, rotations, translations, false,
+                      cv::SOLVEPNP_IPPE);
+  for (std::size_t i = 0; i < translations.size(); ++i) {
+    if (!cv::checkRange(translations[i]) || !cv::checkRange(rotations[i])) continue;
+    const cv::Vec3d t = translations[i];
+    cv::Matx33d rot;
+    cv::Rodrigues(rotations[i], rot);
+    bool in_front = t[2] > 0.0;
+    for (const auto& pt : model_storage) {
+      const cv::Vec3d transformed = rot * cv::Vec3d(pt.x, pt.y, pt.z) + t;
+      in_front = in_front && transformed[2] > 0.0;
+    }
+    if (!in_front) continue;
+    std::array<cv::Point2d, 4> projected_storage;
+    cv::Mat projected(4, 1, CV_64FC2, projected_storage.data());
+    cv::projectPoints(model, rotations[i], translations[i], cameraMatrix(), dist, projected);
+    double sq = 0.0;
+    for (std::size_t k = 0; k < 4; ++k) {
+      const auto diff = projected_storage[k] - pixel_storage[k];
+      sq += diff.dot(diff);
+    }
+    const double rms = std::sqrt(sq * 0.25);
+    if (!std::isfinite(rms) || rms >= result.reprojection_error_px) continue;
+    result.reprojection_error_px = rms;
+    result.position_camera_m = Eigen::Vector3d(t[0], t[1], t[2]);
+    result.corners = pixels;
+  }
+  result.valid = result.position_camera_m.allFinite() && result.position_camera_m.z() > 0.0 &&
+                 result.reprojection_error_px <= 3.0;
+  return result;
+}
+
+void checkOpenCvParitySuite() {
+  const std::array<Eigen::Vector3d, 4> large_plate{
+      Eigen::Vector3d(-0.115, 0.0275, 0.0),
+      Eigen::Vector3d(-0.115, -0.0275, 0.0),
+      Eigen::Vector3d(0.115, -0.0275, 0.0),
+      Eigen::Vector3d(0.115, 0.0275, 0.0),
+  };
+  const std::array<Eigen::Vector3d, 4> general_quad{
+      Eigen::Vector3d(-0.08, 0.04, 0.0),
+      Eigen::Vector3d(-0.05, -0.03, 0.0),
+      Eigen::Vector3d(0.09, -0.02, 0.0),
+      Eigen::Vector3d(0.07, 0.05, 0.0),
+  };
+  const std::vector<std::array<Eigen::Vector3d, 4>> geometries{kPlate, large_plate, general_quad};
+  const std::vector<std::array<double, 5>> distortions{kZeroDistortion, kDistortion};
+
+  std::mt19937 rng(20261125);
+  std::uniform_real_distribution<double> angle_dist(-0.85, 0.85);
+  std::uniform_real_distribution<double> tx_dist(-0.6, 0.6);
+  std::uniform_real_distribution<double> ty_dist(-0.4, 0.4);
+  std::uniform_real_distribution<double> tz_dist(0.5, 4.5);
+  std::normal_distribution<double> noise_dist(0.0, 0.6);
+
+  double max_undist_pos_diff_m = 0.0;
+  double max_undist_rms_diff_px = 0.0;
+  double max_dist_pos_diff_m = 0.0;
+  double max_noiseless_gt_err_m = 0.0;
+  int valid_cases = 0;
+  std::vector<std::pair<std::array<Eigen::Vector2d, 4>, ArmorCornerPnpConfig>> bench_cases;
+
+  for (const auto& geom : geometries) {
+    for (const auto& dist : distortions) {
+      const bool is_undistorted = (dist == kZeroDistortion);
+      const auto cfg = configFor(geom, dist);
+      for (int sample = 0; sample < 40; ++sample) {
+        const cv::Vec3d rvec(angle_dist(rng), angle_dist(rng), angle_dist(rng));
+        const cv::Vec3d tvec(tx_dist(rng), ty_dist(rng), tz_dist(rng));
+        auto pixels = projectPlate(geom, rvec, tvec, dist);
+        const bool noisy = (sample >= 20);
+        if (noisy) {
+          for (auto& pt : pixels) {
+            pt.x() += noise_dist(rng);
+            pt.y() += noise_dist(rng);
+          }
+        }
+        const auto got = solveArmorCorners(pixels, cfg);
+        const auto ref = solveReferenceOpenCv(geom, pixels, dist);
+        assert(got.valid == ref.valid);
+        if (got.valid) {
+          ++valid_cases;
+          const double pos_diff = (got.position_camera_m - ref.position_camera_m).norm();
+          const double rms_diff = std::abs(got.reprojection_error_px - ref.reprojection_error_px);
+          if (!noisy) {
+            const Eigen::Vector3d gt(tvec[0], tvec[1], tvec[2]);
+            const double gt_err = (got.position_camera_m - gt).norm();
+            max_noiseless_gt_err_m = std::max(max_noiseless_gt_err_m, gt_err);
+            assert(gt_err < 1e-8);
+            assert(got.reprojection_error_px < 1e-8);
+          }
+          if (is_undistorted) {
+            max_undist_pos_diff_m = std::max(max_undist_pos_diff_m, pos_diff);
+            max_undist_rms_diff_px = std::max(max_undist_rms_diff_px, rms_diff);
+            assert(pos_diff < 1e-6);
+            assert(rms_diff < 1e-5);
+          } else {
+            max_dist_pos_diff_m = std::max(max_dist_pos_diff_m, pos_diff);
+            assert(pos_diff < 5e-3);
+            assert(got.reprojection_error_px <= ref.reprojection_error_px + 1e-2);
+          }
+          if (bench_cases.size() < 60) bench_cases.emplace_back(pixels, cfg);
+        }
+      }
+    }
+  }
+  assert(valid_cases >= 200);
+
+  using Clock = std::chrono::steady_clock;
+  constexpr int kRounds = 50;
+  double sink = 0.0;
+  const auto t0 = Clock::now();
+  for (int r = 0; r < kRounds; ++r) {
+    for (const auto& item : bench_cases) {
+      const auto res = solveArmorCorners(item.first, item.second);
+      sink += res.position_camera_m.z();
+    }
+  }
+  const double analytical_us =
+      std::chrono::duration<double, std::micro>(Clock::now() - t0).count() /
+      static_cast<double>(kRounds * bench_cases.size());
+
+  const auto t1 = Clock::now();
+  for (int r = 0; r < kRounds; ++r) {
+    for (const auto& item : bench_cases) {
+      const auto res = solveReferenceOpenCv(item.second.object_points_m, item.first,
+                                            item.second.camera.distortion);
+      sink += res.position_camera_m.z();
+    }
+  }
+  const double opencv_us =
+      std::chrono::duration<double, std::micro>(Clock::now() - t1).count() /
+      static_cast<double>(kRounds * bench_cases.size());
+  assert(std::isfinite(sink));
+  std::cout << "armor pnp parity: cases=" << valid_cases
+            << " max_noiseless_gt_err_m=" << max_noiseless_gt_err_m
+            << " max_undist_pos_diff_m=" << max_undist_pos_diff_m
+            << " max_undist_rms_diff_px=" << max_undist_rms_diff_px
+            << " max_dist_pos_diff_m=" << max_dist_pos_diff_m
+            << " analytical_us=" << analytical_us << " opencv_us=" << opencv_us
+            << " speedup=" << (opencv_us / analytical_us) << "x\n";
+}
+
 }  // namespace
 
 int main() {
@@ -238,6 +400,7 @@ int main() {
   checkDepthScaling();
   checkModelOrderMapping();
   checkRejections();
+  checkOpenCvParitySuite();
   std::cout << "armor pnp: OK\n";
   return 0;
 }

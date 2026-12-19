@@ -112,6 +112,33 @@ void ResetTensors(ModelContext &context) {
   context.output.qscale = 1.0f;
 }
 
+constexpr int MockExpectedCandidates(int width, int height) {
+  return (width / 8) * (height / 8) + (width / 16) * (height / 16) +
+         (width / 32) * (height / 32);
+}
+
+void ConfigureDynamicShape(ModelContext &context, int width, int height, CVI_FMT fmt) {
+  const std::size_t in_count = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3u;
+  const int candidates = MockExpectedCandidates(width, height);
+  const std::size_t out_count =
+      static_cast<std::size_t>(nano_armor_vision::kArmorFeatureCount) *
+      static_cast<std::size_t>(candidates);
+  SetName(&context.input, fmt == CVI_FMT_UINT8 ? kUint8InputName : kFloatInputName);
+  context.input.shape.dim[2] = height;
+  context.input.shape.dim[3] = width;
+  context.input.fmt = fmt;
+  context.input.count = in_count;
+  context.input.mem_size = in_count * (fmt == CVI_FMT_FP32 ? sizeof(float)
+                                                           : (fmt == CVI_FMT_BF16 ? sizeof(uint16_t)
+                                                                                  : sizeof(uint8_t)));
+  context.input.pixel_format =
+      fmt == CVI_FMT_UINT8 ? CVI_NN_PIXEL_RGB_PLANAR : CVI_NN_PIXEL_TENSOR;
+
+  context.output.shape.dim[2] = candidates;
+  context.output.count = out_count;
+  context.output.mem_size = out_count * sizeof(float);
+}
+
 void ApplyScenario(ModelContext &context) {
   const std::string &scenario = context.scenario;
   if (scenario == "fp32-ok" || scenario == "detector-fp32") {
@@ -124,6 +151,15 @@ void ApplyScenario(ModelContext &context) {
     context.input.fmt = CVI_FMT_BF16;
     context.input.mem_size = kImageCount * sizeof(uint16_t);
     context.input.pixel_format = CVI_NN_PIXEL_TENSOR;
+  } else if (scenario == "roi256-bf16" || scenario.rfind("roi256-tensor-file:", 0) == 0) {
+    ConfigureDynamicShape(context, 256, 256, CVI_FMT_BF16);
+  } else if (scenario == "roi192-bf16") {
+    ConfigureDynamicShape(context, 192, 192, CVI_FMT_BF16);
+  } else if (scenario == "roi256-bad-output-shape") {
+    ConfigureDynamicShape(context, 256, 256, CVI_FMT_BF16);
+    context.output.shape.dim[2] = nano_armor_vision::kArmorCandidateCount;
+    context.output.count = kOutputCount;
+    context.output.mem_size = kOutputCount * sizeof(float);
   } else if (scenario == "u8-bad-quant") {
     context.input.qscale = 0.5f;
   } else if (scenario == "u8-bad-format") {
@@ -311,7 +347,9 @@ CVI_RC CVI_NN_Forward(CVI_MODEL_HANDLE model, CVI_TENSOR inputs[], int32_t input
   if (fail_second &&
       g_fail_second_forward_calls.fetch_add(1, std::memory_order_relaxed) + 1 == 2)
     return 8;
-  if (context->scenario.rfind("tensor-file:", 0) == 0 || fail_second) {
+  const bool is_roi256_file =
+      context->scenario.rfind("roi256-tensor-file:", 0) == 0;
+  if (context->scenario.rfind("tensor-file:", 0) == 0 || fail_second || is_roi256_file) {
     // 张量句柄仍按真实 ABI 核对；输入内容由调用方决定，本场景不做像素校验。
     if (inputs != &context->input || outputs != &context->output ||
         input_num != 1 || output_num != 1) {
@@ -319,18 +357,43 @@ CVI_RC CVI_NN_Forward(CVI_MODEL_HANDLE model, CVI_TENSOR inputs[], int32_t input
       return 9;
     }
     const char *prefix =
-        fail_second ? "tensor-file-fail-second:" : "tensor-file:";
+        is_roi256_file ? "roi256-tensor-file:"
+                       : (fail_second ? "tensor-file-fail-second:" : "tensor-file:");
     const std::string path = context->scenario.substr(std::strlen(prefix));
     if (path.empty() || path.front() != '/') return 10;
     std::FILE *file = std::fopen(path.c_str(), "rb");
     if (file == nullptr) return 10;
+    const std::size_t expected_bytes = context->output.mem_size;
     const std::size_t bytes =
-        std::fread(context->output_storage, 1, sizeof(context->output_storage), file);
+        std::fread(context->output_storage, 1, expected_bytes, file);
     const int trailing = std::fgetc(file);
-    const bool valid = bytes == sizeof(context->output_storage) && trailing == EOF &&
+    const bool valid = bytes == expected_bytes && trailing == EOF &&
                        !std::ferror(file);
     const int closed = std::fclose(file);
     return valid && closed == 0 ? 0 : 10;
+  }
+  if (context->scenario == "roi256-bf16" || context->scenario == "roi192-bf16") {
+    if (inputs != &context->input || outputs != &context->output ||
+        input_num != 1 || output_num != 1) {
+      Trace("input_mismatch");
+      return 9;
+    }
+    const std::size_t candidates = static_cast<std::size_t>(context->output.shape.dim[2]);
+    std::memset(context->output_storage, 0, context->output.mem_size);
+    const bool is_256 = context->scenario == "roi256-bf16";
+    const float pts[8] = {is_256 ? 98.0f : 66.0f,  is_256 ? 108.0f : 76.0f,
+                          is_256 ? 98.0f : 66.0f,  is_256 ? 148.0f : 116.0f,
+                          is_256 ? 158.0f : 126.0f, is_256 ? 148.0f : 116.0f,
+                          is_256 ? 158.0f : 126.0f, is_256 ? 108.0f : 76.0f};
+    const std::size_t color_id = is_256 ? 0u : 1u;
+    const std::size_t class_id = is_256 ? 1u : 3u;
+    context->output_storage[color_id * candidates + 0] = 1.0f;
+    context->output_storage[(4u + class_id) * candidates + 0] = is_256 ? 0.92f : 0.88f;
+    for (std::size_t p = 0; p < 8; ++p) {
+      context->output_storage[(13u + p) * candidates + 0] = pts[p];
+    }
+    ++context->frame;
+    return 0;
   }
   if (context->scenario.rfind("detector-", 0) == 0) {
     if (inputs != &context->input || outputs != &context->output ||

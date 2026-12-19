@@ -254,6 +254,32 @@ void testCleanupFailureDoesNotThrow() {
   CheckCleanupThenUnload(ReadTrace());
 }
 
+void testDynamicRoiModelContracts() {
+  ClearTrace();
+  {
+    RuntimeModel roi256("roi256-bf16", MOCK_CVIRUNTIME_PATH);
+    CHECK(roi256.input().shape == (std::vector<int64_t>{1, 3, 256, 256}));
+    CHECK(roi256.output().shape == (std::vector<int64_t>{1, 21, 1344, 1}));
+    CHECK(roi256.output().count == 21u * 1344u);
+  }
+  CheckCleanupThenUnload(ReadTrace());
+
+  ClearTrace();
+  {
+    RuntimeModel roi192("roi192-bf16", MOCK_CVIRUNTIME_PATH);
+    CHECK(roi192.input().shape == (std::vector<int64_t>{1, 3, 192, 192}));
+    CHECK(roi192.output().shape == (std::vector<int64_t>{1, 21, 756, 1}));
+  }
+  CheckCleanupThenUnload(ReadTrace());
+
+  ClearTrace();
+  const std::string bad_msg = ExpectThrow([] {
+    RuntimeModel bad("roi256-bad-output-shape", MOCK_CVIRUNTIME_PATH);
+  });
+  CHECK(bad_msg.find("output tensor contract violated") != std::string::npos);
+  CheckCleanupThenUnload(ReadTrace());
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -268,6 +294,7 @@ int main(int argc, char **argv) {
   testNullOutputPointer();
   testForwardFailureThenDestruct();
   testCleanupFailureDoesNotThrow();
+  testDynamicRoiModelContracts();
 
   if (g_failures != 0) {
     std::printf("npu runtime: %d check(s) failed\n", g_failures);

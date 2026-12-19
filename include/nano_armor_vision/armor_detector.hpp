@@ -80,23 +80,34 @@ class NpuArmorDetector {
   NpuArmorDetector(NpuArmorDetector&&) = delete;
   NpuArmorDetector& operator=(NpuArmorDetector&&) = delete;
 
+  /** @brief 当前已加载模型的输入宽度 px。 */
+  int inputWidth() const noexcept;
+  /** @brief 当前已加载模型的输入高度 px。 */
+  int inputHeight() const noexcept;
+  /** @brief 当前已加载模型输出的候选总数（如 640x480 为 6300，256x256 为 1344）。 */
+  int candidateCount() const noexcept;
+
   /**
    * @brief 同步完成输入验证、预处理、forward，并捕获当前输出指针。
    * @param image 行主序 RGB8 图像视图，须非空且宽高为正。
    * @param rgb_bytes image.rgb 的字节数，须等于 width * height * 3。
    * @param options 解码参数。
    * @param before_forward 输入张量写完后、SDK forward 前的同步回调。
+   * @param after_preprocess_verify 预处理写完输入张量后、forward 前的可选一致性校验；
+   *        返回 false 时中止本次前向并释放 lease（用于共享内存 Seqlock 撕裂检测）。
    */
   NpuArmorInferenceStart beginInfer(const ArmorImage& image, std::size_t rgb_bytes,
                                     const ArmorDecodeOptions& options,
-                                    const std::function<void()>& before_forward = {});
+                                    const std::function<void()>& before_forward = {},
+                                    const std::function<bool()>& after_preprocess_verify = {});
 
   /** @brief 消费 token，仅执行 CPU decode。 */
   NpuArmorFrameResult finishInfer(InferenceToken&& token);
 
   /** @brief 同步处理一帧 RGB8 图像。 */
   NpuArmorFrameResult detect(const ArmorImage& image, std::size_t rgb_bytes,
-                             const ArmorDecodeOptions& options);
+                             const ArmorDecodeOptions& options,
+                             const std::function<bool()>& after_preprocess_verify = {});
 
  private:
   std::shared_ptr<Impl> impl_;

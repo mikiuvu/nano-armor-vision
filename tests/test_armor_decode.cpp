@@ -845,6 +845,181 @@ void testConfidenceHelperAndCornerOrder() {
   CHECK(ordered[3].x == detection.points[2].x && ordered[3].y == detection.points[2].y);
 }
 
+void testPlanarRgbEquivalence() {
+  struct Case {
+    int width;
+    int height;
+    int offset;
+  };
+  const Case cases[] = {
+      {640, 480, 0},
+      {640, 480, 1},
+      {640, 360, 0},
+      {320, 480, 0},
+      {800, 600, 0},
+  };
+  for (const auto &c : cases) {
+    const size_t plane = static_cast<size_t>(c.width) * c.height;
+    std::vector<uint8_t> packed(plane * 3 + static_cast<size_t>(c.offset), 0);
+    std::vector<uint8_t> planar(plane * 3 + static_cast<size_t>(c.offset), 0);
+    uint8_t *packed_ptr = packed.data() + c.offset;
+    uint8_t *planar_ptr = planar.data() + c.offset;
+    for (size_t i = 0; i < plane; ++i) {
+      const uint8_t r = static_cast<uint8_t>((i * 7 + 13) & 0xFF);
+      const uint8_t g = static_cast<uint8_t>((i * 11 + 59) & 0xFF);
+      const uint8_t b = static_cast<uint8_t>((i * 19 + 197) & 0xFF);
+      packed_ptr[i * 3] = r;
+      packed_ptr[i * 3 + 1] = g;
+      packed_ptr[i * 3 + 2] = b;
+      planar_ptr[i] = r;
+      planar_ptr[plane + i] = g;
+      planar_ptr[2 * plane + i] = b;
+    }
+    const ArmorImage img_packed{packed_ptr, c.width, c.height, ArmorPixelLayout::kRgbPacked};
+    const ArmorImage img_planar{planar_ptr, c.width, c.height, ArmorPixelLayout::kRgbPlanar};
+    const ArmorLetterbox box = armorLetterbox(img_packed, kArmorInputWidth, kArmorInputHeight);
+    CHECK(box.valid);
+
+    std::vector<uint8_t> u8_packed;
+    std::vector<uint8_t> u8_planar;
+    CHECK(writeArmorInputRgbU8(img_packed, box, &u8_packed));
+    CHECK(writeArmorInputRgbU8(img_planar, box, &u8_planar));
+    CHECK(u8_packed == u8_planar);
+
+    std::vector<float> f32_packed;
+    std::vector<float> f32_planar;
+    CHECK(writeArmorInputRgbFloat(img_packed, box, &f32_packed));
+    CHECK(writeArmorInputRgbFloat(img_planar, box, &f32_planar));
+    CHECK(f32_packed == f32_planar);
+
+    std::vector<uint16_t> bf16_packed;
+    std::vector<uint16_t> bf16_planar;
+    CHECK(writeArmorInputRgbBf16(img_packed, box, &bf16_packed));
+    CHECK(writeArmorInputRgbBf16(img_planar, box, &bf16_planar));
+    CHECK(bf16_packed == bf16_planar);
+  }
+}
+
+void testDynamicGridAndRoiCropEquivalence() {
+  CHECK(armorExpectedCandidateCount(640, 480) == 6300);
+  CHECK(armorExpectedCandidateCount(256, 256) == 1344);
+  CHECK(armorExpectedCandidateCount(192, 192) == 756);
+  CHECK(armorExpectedCandidateCount(320, 320) == 2100);
+  CHECK(armorExpectedCandidateCount(128, 128) == 336);
+  CHECK(armorExpectedCandidateCount(0, 256) == 0);
+  CHECK(armorExpectedCandidateCount(-32, 256) == 0);
+  CHECK(armorExpectedCandidateCount(250, 256) == 0);
+  CHECK(armorExpectedCandidateCount(4128, 256) == 0);
+
+  constexpr int kFullW = 640;
+  constexpr int kFullH = 480;
+  constexpr size_t kFullPlane = static_cast<size_t>(kFullW) * kFullH;
+  std::vector<uint8_t> full_packed(kFullPlane * 3 + 3, 0);
+  std::vector<uint8_t> full_planar(kFullPlane * 3 + 3, 0);
+  uint8_t *packed_ptr = full_packed.data() + 1;
+  uint8_t *planar_ptr = full_planar.data() + 1;
+  for (int y = 0; y < kFullH; ++y) {
+    for (int x = 0; x < kFullW; ++x) {
+      const size_t idx = static_cast<size_t>(y) * kFullW + x;
+      const uint8_t r = static_cast<uint8_t>((x * 5 + y * 3 + 17) & 0xFF);
+      const uint8_t g = static_cast<uint8_t>((x * 7 + y * 11 + 41) & 0xFF);
+      const uint8_t b = static_cast<uint8_t>((x * 13 + y * 19 + 89) & 0xFF);
+      packed_ptr[idx * 3] = r;
+      packed_ptr[idx * 3 + 1] = g;
+      packed_ptr[idx * 3 + 2] = b;
+      planar_ptr[idx] = r;
+      planar_ptr[kFullPlane + idx] = g;
+      planar_ptr[2 * kFullPlane + idx] = b;
+    }
+  }
+
+  struct RoiCase {
+    ArmorRoiRect roi;
+    int in_w;
+    int in_h;
+  };
+  const RoiCase cases[] = {
+      {{197, 113, 256, 256}, 256, 256},  // 1:1 非对齐原点直裁
+      {{0, 0, 256, 256}, 256, 256},      // 左上边界
+      {{384, 224, 256, 256}, 256, 256},  // 右下边界
+      {{120, 60, 360, 360}, 256, 256},   // 下采样双线性
+      {{210, 140, 200, 120}, 192, 192},  // 非正方形带灰边填充
+      {{300, 200, 140, 140}, 192, 192},  // 上采样双线性
+  };
+
+  for (const auto &c : cases) {
+    // 构造手工裁剪的参考小图。
+    const size_t crop_plane = static_cast<size_t>(c.roi.width) * c.roi.height;
+    std::vector<uint8_t> manual_packed(crop_plane * 3, 0);
+    for (int y = 0; y < c.roi.height; ++y) {
+      for (int x = 0; x < c.roi.width; ++x) {
+        const size_t src = (static_cast<size_t>(c.roi.y + y) * kFullW + (c.roi.x + x)) * 3;
+        const size_t dst = (static_cast<size_t>(y) * c.roi.width + x) * 3;
+        manual_packed[dst] = packed_ptr[src];
+        manual_packed[dst + 1] = packed_ptr[src + 1];
+        manual_packed[dst + 2] = packed_ptr[src + 2];
+      }
+    }
+
+    const ArmorImage img_manual{manual_packed.data(), c.roi.width, c.roi.height,
+                                ArmorPixelLayout::kRgbPacked};
+    const ArmorImage img_packed{packed_ptr, kFullW, kFullH, ArmorPixelLayout::kRgbPacked, c.roi};
+    const ArmorImage img_planar{planar_ptr, kFullW, kFullH, ArmorPixelLayout::kRgbPlanar, c.roi};
+
+    const ArmorLetterbox box_manual = armorLetterbox(img_manual, c.in_w, c.in_h);
+    const ArmorLetterbox box_packed = armorLetterbox(img_packed, c.in_w, c.in_h);
+    const ArmorLetterbox box_planar = armorLetterbox(img_planar, c.in_w, c.in_h);
+    CHECK(box_manual.valid && box_packed.valid && box_planar.valid);
+    CHECK(box_packed.roi_x == c.roi.x && box_packed.roi_y == c.roi.y);
+    CHECK(box_packed.scale == box_manual.scale && box_packed.pad_x == box_manual.pad_x &&
+          box_packed.pad_y == box_manual.pad_y);
+
+    // 校验坐标还原直接回到整图坐标系。
+    float mx = 0.0f, my = 0.0f, ox = 0.0f, oy = 0.0f;
+    box_manual.toOriginal(100.0f, 90.0f, &mx, &my);
+    box_packed.toOriginal(100.0f, 90.0f, &ox, &oy);
+    CHECK_NEAR(ox, mx + static_cast<float>(c.roi.x), 1e-5);
+    CHECK_NEAR(oy, my + static_cast<float>(c.roi.y), 1e-5);
+
+    std::vector<uint8_t> u8_m, u8_pk, u8_pl;
+    CHECK(writeArmorInputRgbU8(img_manual, box_manual, &u8_m));
+    CHECK(writeArmorInputRgbU8(img_packed, box_packed, &u8_pk));
+    CHECK(writeArmorInputRgbU8(img_planar, box_planar, &u8_pl));
+    CHECK(u8_pk == u8_m && u8_pl == u8_m);
+
+    std::vector<float> f32_m, f32_pk, f32_pl;
+    CHECK(writeArmorInputRgbFloat(img_manual, box_manual, &f32_m));
+    CHECK(writeArmorInputRgbFloat(img_packed, box_packed, &f32_pk));
+    CHECK(writeArmorInputRgbFloat(img_planar, box_planar, &f32_pl));
+    CHECK(f32_pk == f32_m && f32_pl == f32_m);
+
+    std::vector<uint16_t> bf16_m, bf16_pk, bf16_pl;
+    CHECK(writeArmorInputRgbBf16(img_manual, box_manual, &bf16_m));
+    CHECK(writeArmorInputRgbBf16(img_packed, box_packed, &bf16_pk));
+    CHECK(writeArmorInputRgbBf16(img_planar, box_planar, &bf16_pl));
+    CHECK(bf16_pk == bf16_m && bf16_pl == bf16_m);
+  }
+
+  // 非法/越界 ROI 必须拒绝。
+  const ArmorRoiRect bad_rois[] = {
+      {-1, 0, 100, 100},
+      {0, -1, 100, 100},
+      {10, 0, 0, 0},
+      {500, 0, 200, 200},
+      {0, 400, 200, 200},
+  };
+  for (const auto &bad : bad_rois) {
+    const ArmorImage bad_img{planar_ptr, kFullW, kFullH, ArmorPixelLayout::kRgbPlanar, bad};
+    CHECK(!armorLetterbox(bad_img, 256, 256).valid);
+  }
+  // box 与 image.roi 不一致时写入器必须拒绝。
+  const ArmorImage img_a{planar_ptr, kFullW, kFullH, ArmorPixelLayout::kRgbPlanar, {10, 20, 256, 256}};
+  const ArmorImage img_b{planar_ptr, kFullW, kFullH, ArmorPixelLayout::kRgbPlanar, {12, 20, 256, 256}};
+  const ArmorLetterbox box_a = armorLetterbox(img_a, 256, 256);
+  std::vector<uint16_t> bf16_tmp;
+  CHECK(!writeArmorInputRgbBf16(img_b, box_a, &bf16_tmp));
+}
+
 }  // namespace
 
 int main() {
@@ -865,6 +1040,8 @@ int main() {
   testAbnormalArguments();
   testBoundingRectMatchesCv();
   testConfidenceHelperAndCornerOrder();
+  testPlanarRgbEquivalence();
+  testDynamicGridAndRoiCropEquivalence();
 
   if (g_failures != 0) {
     std::printf("npu armor decode: %d check(s) failed\n", g_failures);

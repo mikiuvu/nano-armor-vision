@@ -11,13 +11,14 @@
 
 namespace nano_armor_vision {
 
-/** @brief P6 图像；rgb 为按行 RGB 三通道字节，可选帧身份来自头注释（timestamp_us 与外部请求时钟一致）。 */
+/** @brief P6 图像；rgb 默认按行交错 RGB 排列，rgb_planar=true 时为连续三平面 RRR...GGG...BBB...。 */
 struct PpmImage {
   int width{0};
   int height{0};
   std::vector<uint8_t> rgb;
   uint64_t timestamp_us{0};
   uint64_t frame_seq{0};
+  bool rgb_planar{false};
 };
 
 /**

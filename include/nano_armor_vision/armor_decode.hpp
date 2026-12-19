@@ -37,6 +37,14 @@ constexpr float kArmorDefaultScoreThreshold = 0.5f;
 constexpr float kArmorDefaultNmsThreshold = 0.2f;
 constexpr uint8_t kArmorLetterboxFill = 124;
 
+/**
+ * @brief 计算 YOLOv8 三尺度检测头（stride 8/16/32）对应的候选总数。
+ * @param input_width 模型输入宽 px，须为 32 的正整数倍且不超过 4096。
+ * @param input_height 模型输入高 px，须为 32 的正整数倍且不超过 4096。
+ * @return 合法时返回 (W/8)*(H/8) + (W/16)*(H/16) + (W/32)*(H/32)，否则返回 0。
+ */
+int armorExpectedCandidateCount(int input_width, int input_height);
+
 // uint8 输入契约：模型输入张量名与 SDK 像素格式枚举值（CVI_NN_PIXEL_RGB_PLANAR = 2）。
 constexpr const char* kArmorUint8InputName = "images_raw";
 constexpr int kArmorUint8PixelFormatRgbPlanar = 2;
@@ -76,17 +84,37 @@ enum class ArmorSelfColor : int {
 /** @brief 未指定的己方颜色；配置校验阶段拒绝该值，避免缺字段时静默保留双方目标。 */
 constexpr ArmorSelfColor kArmorSelfColorUnspecified = static_cast<ArmorSelfColor>(-1);
 
-/** @brief 行主序 RGB8 图像视图；不拥有像素。 */
+/** @brief RGB8 像素内存布局。 */
+enum class ArmorPixelLayout : int {
+  kRgbPacked = 0,  ///< 行主序交错排列 RGBRGB...（HWC）
+  kRgbPlanar = 1,  ///< 连续三平面排列 RRR...GGG...BBB...（CHW）
+};
+
+/** @brief 原图内的零拷贝裁剪矩形（左上角坐标与宽高，px）；全零表示整幅原图。 */
+struct ArmorRoiRect {
+  int x{0};
+  int y{0};
+  int width{0};
+  int height{0};
+
+  constexpr bool empty() const noexcept { return width <= 0 || height <= 0; }
+};
+
+/** @brief RGB8 图像视图；不拥有像素。 */
 struct ArmorImage {
   const uint8_t* rgb{nullptr};
   int width{0};
   int height{0};
+  ArmorPixelLayout layout{ArmorPixelLayout::kRgbPacked};
+  ArmorRoiRect roi{};
 };
 
 /** @brief letterbox 变换；坐标还原使用 toOriginal。 */
 struct ArmorLetterbox {
   int origin_width{0};
   int origin_height{0};
+  int roi_x{0};
+  int roi_y{0};
   int input_width{0};
   int input_height{0};
   int resized_width{0};

@@ -513,6 +513,41 @@ void TestIndependentSlots() {
   }
   CheckLifetime(3, 2, 2, 1);
 }
+
+void TestDynamicRoiDetector() {
+  ClearTrace();
+  const auto pixels = PatternImage();
+  {
+    NpuArmorDetector roi_det("roi256-bf16", MOCK_CVIRUNTIME_PATH);
+    Require(roi_det.inputWidth() == 256 && roi_det.inputHeight() == 256 &&
+                roi_det.candidateCount() == 1344,
+            "roi256 detector exposes dynamic input/candidate geometry");
+
+    // 传入 6300 候选数与 256x256 模型不匹配时须拒绝。
+    ArmorDecodeOptions bad_opts;
+    bad_opts.candidates = 6300;
+    CheckRejected(roi_det.detect({pixels.data(), 640, 480}, pixels.size(), bad_opts));
+
+    // 越界 ROI 须在触碰张量前被拒绝。
+    ArmorDecodeOptions roi_opts;
+    roi_opts.candidates = roi_det.candidateCount();
+    roi_opts.my_color = ArmorSelfColor::kBoth;
+    ArmorImage bad_roi{pixels.data(), 640, 480, ArmorPixelLayout::kRgbPacked, {500, 0, 256, 256}};
+    CheckRejected(roi_det.detect(bad_roi, pixels.size(), roi_opts));
+
+    // 合法 ROI (150, 90, 256, 256)：网络内 (98,108)-(158,148) 须自动还原到整图 (248,198)-(308,238)。
+    ArmorImage roi_img{pixels.data(), 640, 480, ArmorPixelLayout::kRgbPlanar, {150, 90, 256, 256}};
+    const auto result = roi_det.detect(roi_img, pixels.size(), roi_opts);
+    Require(result.decoded.ok && result.decoded.detections.size() == 1u,
+            "roi256 detect succeeds");
+    const auto &det = result.decoded.detections.front();
+    Require(det.class_id == 1 && det.color_id == 0, "roi256 class and color");
+    Require(det.points[0].x == 248.0f && det.points[0].y == 198.0f &&
+                det.points[2].x == 308.0f && det.points[2].y == 238.0f,
+            "roi256 coordinates restored to full-frame space");
+  }
+  CheckLifetime(1);
+}
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -533,6 +568,7 @@ int main(int argc, char **argv) {
     TestTokenAbandonAndRepeat();
     TestTokenOutlivesDetector();
     TestIndependentSlots();
+    TestDynamicRoiDetector();
     std::cout << "npu armor detector: OK (dtypes, staged tokens, isolation, tensor-file)\n";
     return 0;
   } catch (const std::exception &error) {

@@ -72,8 +72,8 @@ struct TensorCandidate {
 
 constexpr std::array<int, 4> kProjectToRawPoint{1, 0, 3, 2};
 
-std::vector<float> BuildTensor(const std::vector<TensorCandidate>& candidates) {
-  constexpr std::size_t stride = kArmorCandidateCount;
+std::vector<float> BuildTensor(const std::vector<TensorCandidate>& candidates,
+                               std::size_t stride = kArmorCandidateCount) {
   std::vector<float> tensor(static_cast<std::size_t>(kArmorFeatureCount) * stride, 0.0f);
   for (std::size_t index = 0; index < candidates.size(); ++index) {
     const auto& candidate = candidates[index];
@@ -320,6 +320,25 @@ void CheckConfigValidation() {
   defer_single.defer_decode_until_next_forward = true;
   ExpectThrows("defer_single_slot", [&] { validateVisionConfig(defer_single); });
 
+  auto roi_no_model = config;
+  roi_no_model.roi_tracker.enabled = true;
+  ExpectThrows("roi_no_model", [&] { validateVisionConfig(roi_no_model); });
+
+  auto roi_two_slots = config;
+  roi_two_slots.pipeline_slots = 2;
+  roi_two_slots.roi_tracker.enabled = true;
+  roi_two_slots.roi_tracker.model_path = "roi256-bf16";
+  ExpectThrows("roi_two_slots", [&] { validateVisionConfig(roi_two_slots); });
+
+  auto roi_bad_scale = config;
+  roi_bad_scale.roi_tracker.expand_scale = 0.5f;
+  ExpectThrows("roi_bad_scale", [&] { validateVisionConfig(roi_bad_scale); });
+
+  auto roi_bad_minmax = config;
+  roi_bad_minmax.roi_tracker.min_size_px = 300;
+  roi_bad_minmax.roi_tracker.max_size_px = 200;
+  ExpectThrows("roi_bad_minmax", [&] { validateVisionConfig(roi_bad_minmax); });
+
 #if defined(NANO_ARMOR_VISION_HAS_PNP) && defined(NANO_ARMOR_VISION_HAS_JSON)
   nlohmann::json valid;
   valid["model_path"] = "detector-u8";
@@ -355,6 +374,30 @@ void CheckConfigValidation() {
   two_slots["pipeline_slots"] = 2;
   two_slots["defer_decode_until_next_forward"] = true;
   assert(parseVisionConfig(two_slots).defer_decode_until_next_forward);
+
+  auto with_roi = valid;
+  with_roi["roi_tracker"] = {
+      {"enabled", true},
+      {"model_path", "roi256-bf16"},
+      {"expand_scale", 2.5},
+      {"min_size_px", 256},
+      {"max_size_px", 384},
+      {"max_misses", 1},
+      {"full_refresh_frames", 12},
+      {"max_reproj_error_px", 5.0},
+      {"velocity_gain", 0.5},
+      {"max_predict_shift_px", 64.0},
+  };
+  const auto parsed_roi = parseVisionConfig(with_roi);
+  assert(parsed_roi.roi_tracker.enabled);
+  assert(parsed_roi.roi_tracker.model_path == "roi256-bf16");
+  assert(parsed_roi.roi_tracker.min_size_px == 256);
+  assert(parsed_roi.roi_tracker.max_size_px == 384);
+  assert(parsed_roi.roi_tracker.full_refresh_frames == 12);
+
+  auto bad_roi_json = valid;
+  bad_roi_json["roi_tracker"] = {{"enabled", true}};
+  ExpectThrows("bad_roi_json_missing_model", [&] { parseVisionConfig(bad_roi_json); });
 
   auto valid_classes = valid;
   valid_classes["allowed_class_ids"] = {0, 1, 3, 8};
@@ -567,6 +610,213 @@ void CheckTwoSlotPipelineAndShutdown() {
   std::cout << "two-slot pipeline and shutdown ok\n";
 }
 
+void CheckDirectFrameAndCompletionWakeup() {
+  const std::string tensor_path = ScratchPath("nav_direct_wake.f32");
+  WriteTensor(tensor_path, BuildTensor(HeavyCandidates(0.91f)));
+  VisionWorker worker(BaseConfig("tensor-file:" + tensor_path));
+  assert(worker.readyForSubmit());
+
+  // 验证 wakeWaiters 能立即打断长超时阻塞等待。
+  std::thread waker([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    worker.wakeWaiters();
+  });
+  const auto wake_begin = std::chrono::steady_clock::now();
+  const bool got_on_wake = worker.waitForCompleted(500000);
+  const double wake_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wake_begin)
+          .count();
+  waker.join();
+  assert(!got_on_wake);
+  assert(wake_ms < 200.0);
+
+  // 1) 直读 planar 帧正常推理并立刻唤醒等待者。
+  auto backing = std::make_shared<std::vector<uint8_t>>(640 * 480 * 3, 42);
+  VisionRequest direct_ok;
+  direct_ok.stamp = 21000000;
+  direct_ok.sequence = 1;
+  direct_ok.verify_metadata = false;
+  ArmorDirectFrame df_ok;
+  df_ok.image = ArmorImage{backing->data(), 640, 480, ArmorPixelLayout::kRgbPlanar};
+  df_ok.rgb_bytes = backing->size();
+  df_ok.owner = backing;
+  df_ok.validate_before_read = [] { return true; };
+  df_ok.validate_after_read = [] { return true; };
+  direct_ok.direct_frame = df_ok;
+  assert(worker.submit(std::move(direct_ok)));
+  assert(worker.waitForCompleted(1000000));
+  const auto r_ok = worker.poll(21000000, 1000000);
+  assert(r_ok && r_ok->frame_valid && r_ok->error.empty());
+  assert(!r_ok->detections.empty());
+  assert(std::abs(r_ok->detections.front().score - 0.91f) < 1e-6f);
+  assert(worker.readyForSubmit());
+
+  // 2) 预处理后 Seqlock 撕裂检测拒绝进入 forward，且不破坏下一帧。
+  VisionRequest direct_torn;
+  direct_torn.stamp = 21000001;
+  direct_torn.sequence = 2;
+  direct_torn.verify_metadata = false;
+  ArmorDirectFrame df_torn = df_ok;
+  df_torn.validate_after_read = [] { return false; };
+  direct_torn.direct_frame = df_torn;
+  assert(worker.submit(std::move(direct_torn)));
+  assert(worker.waitForCompleted(1000000));
+  const auto r_torn = worker.poll(21000001, 1000000);
+  assert(r_torn && r_torn->frame_valid && r_torn->error == "camera_frame_torn");
+  assert(r_torn->stage_ms[1] < 0.0);  // 未执行 forward
+  assert(worker.readyForSubmit());
+
+  // 3) 撕裂后的下一帧仍可正常推理。
+  VisionRequest after_torn;
+  after_torn.stamp = 21000002;
+  after_torn.sequence = 3;
+  after_torn.verify_metadata = false;
+  after_torn.direct_frame = df_ok;
+  assert(worker.submit(std::move(after_torn)));
+  assert(worker.waitForCompleted(1000000));
+  const auto r_next = worker.poll(21000002, 1000000);
+  assert(r_next && r_next->frame_valid && r_next->error.empty());
+
+  std::filesystem::remove(tensor_path);
+  std::cout << "direct frame and completion wakeup ok\n";
+}
+
+void CheckDualModelRoiTracker() {
+  const std::string full_tensor_path = ScratchPath("nav_dual_full.f32");
+  const std::string roi_tensor_path = ScratchPath("nav_dual_roi.f32");
+
+#ifdef NANO_ARMOR_VISION_HAS_PNP
+  const auto full_pixels = ProjectPlate(kSmallPlate, kBoardCameraM);
+#else
+  const std::array<std::array<double, 2>, 4> full_pixels{
+      {{280.0, 260.0}, {280.0, 220.0}, {360.0, 220.0}, {360.0, 260.0}}};
+#endif
+  // 计算预期 1:1 256x256 ROI 左上角，用于在 ROI 局部坐标系内构造精确投影输出。
+  double min_x = 1e9, min_y = 1e9, max_x = -1e9, max_y = -1e9;
+  for (const auto& pt : full_pixels) {
+    min_x = std::min(min_x, pt[0]);
+    min_y = std::min(min_y, pt[1]);
+    max_x = std::max(max_x, pt[0]);
+    max_y = std::max(max_y, pt[1]);
+  }
+  const double cx = 0.5 * (min_x + max_x);
+  const double cy = 0.5 * (min_y + max_y);
+  const int expected_rx = std::clamp(static_cast<int>(std::lround(cx - 128.0)), 0, kWidth - 256);
+  const int expected_ry = std::clamp(static_cast<int>(std::lround(cy - 128.0)), 0, kHeight - 256);
+
+  auto shiftToRoi = [](const std::array<std::array<double, 2>, 4>& pts, int rx, int ry) {
+    std::array<std::array<double, 2>, 4> local{};
+    for (int i = 0; i < 4; ++i) {
+      local[i] = {pts[i][0] - static_cast<double>(rx), pts[i][1] - static_cast<double>(ry)};
+    }
+    return local;
+  };
+
+  WriteTensor(full_tensor_path, BuildTensor({{3, 0, 0.93f, full_pixels}}, 6300));
+  WriteTensor(roi_tensor_path,
+              BuildTensor({{3, 0, 0.94f, shiftToRoi(full_pixels, expected_rx, expected_ry)}},
+                          1344));
+
+  VisionConfig config = BaseConfig("tensor-file:" + full_tensor_path);
+  config.roi_tracker.enabled = true;
+  config.roi_tracker.model_path = "roi256-tensor-file:" + roi_tensor_path;
+  config.roi_tracker.expand_scale = 2.0f;
+  config.roi_tracker.min_size_px = 0;  // 自动采用 256x256 1:1 裁切
+  config.roi_tracker.max_misses = 1;
+  config.roi_tracker.full_refresh_frames = 2;
+  config.roi_tracker.max_reproj_error_px = 4.0;
+  VisionWorker worker(config);
+
+  auto backing = std::make_shared<std::vector<uint8_t>>(kWidth * kHeight * 3u, 64);
+  auto makeDirectReq = [&](uint64_t stamp, uint64_t seq, bool after_ok) {
+    VisionRequest req = MakeRequest(stamp, nullptr);
+    req.sequence = seq;
+    ArmorDirectFrame df;
+    df.image = ArmorImage{backing->data(), kWidth, kHeight, ArmorPixelLayout::kRgbPlanar};
+    df.rgb_bytes = backing->size();
+    df.owner = backing;
+    df.validate_before_read = [] { return true; };
+    df.validate_after_read = [after_ok] { return after_ok; };
+    req.direct_frame = df;
+    return req;
+  };
+  auto runDirect = [&](uint64_t stamp, uint64_t seq, bool after_ok = true) {
+    assert(worker.submit(makeDirectReq(stamp, seq, after_ok)));
+    assert(worker.waitForCompleted(2000000));
+    auto res = worker.poll(stamp, 2000000);
+    assert(res.has_value() && res->stamp == stamp);
+    return *res;
+  };
+
+  // Frame 1 (SEARCH): 走全图 640x480 模型并锁定。
+  const auto f1 = runDirect(30000000, 1);
+  assert(f1.error.empty() && !f1.used_roi_model && f1.roi_rect.empty());
+  assert(f1.detections.size() == 1u);
+#ifdef NANO_ARMOR_VISION_HAS_PNP
+  assert(f1.pose.pnp_valid);
+#endif
+
+  // Frame 2 (LOCKED): 自动切换 256x256 ROI 模型，原图坐标还原后 PnP 位姿一致。
+  const auto f2 = runDirect(30033000, 2);
+  assert(f2.error.empty() && f2.used_roi_model);
+  assert(f2.roi_rect.x == expected_rx && f2.roi_rect.y == expected_ry &&
+         f2.roi_rect.width == 256 && f2.roi_rect.height == 256);
+  assert(f2.detections.size() == 1u);
+#ifdef NANO_ARMOR_VISION_HAS_PNP
+  assert(f2.pose.pnp_valid);
+  assert((f2.pose.pnp.position_camera_m - kBoardCameraM).norm() < 1e-4);
+  assert((f2.pose.position_body_m - BoardBodyM()).norm() < 1e-4);
+#endif
+
+  // Frame 3 (LOCKED + Seqlock 撕裂): 瞬态跳过，不丢锁也不消耗周期复核计数。
+  const auto f3 = runDirect(30066000, 3, false);
+  assert(f3.error == "camera_frame_torn" && f3.used_roi_model);
+
+  // Frame 4 (LOCKED): 撕裂后仍保持 ROI 锁定；完成后达到 full_refresh_frames=2，触发下一帧全图复核。
+  const auto f4 = runDirect(30099000, 4);
+  assert(f4.error.empty() && f4.used_roi_model);
+  assert(f4.detections.size() == 1u);
+
+  // Frame 5 (VERIFY): 周期复核走全图模型并续锁。
+  const auto f5 = runDirect(30132000, 5);
+  assert(f5.error.empty() && !f5.used_roi_model && f5.roi_rect.empty());
+  assert(f5.detections.size() == 1u);
+
+#ifdef NANO_ARMOR_VISION_HAS_PNP
+  // Frame 6 (LOCKED -> PnP 重投影误差超门限): 立刻脱锁回全图。
+  auto bad_corners = shiftToRoi(full_pixels, expected_rx, expected_ry);
+  bad_corners[0][0] -= 30.0;
+  bad_corners[2][1] += 28.0;
+  WriteTensor(roi_tensor_path, BuildTensor({{3, 0, 0.92f, bad_corners}}, 1344));
+  const auto f6 = runDirect(30165000, 6);
+  assert(f6.error.empty() && f6.used_roi_model);
+  assert(!f6.pose.pnp_valid || f6.pose.pnp.reprojection_error_px > 4.0);
+
+  // Frame 7 (SEARCH): 误差超限后强制回到全图重新锁定。
+  const auto f7 = runDirect(30198000, 7);
+  assert(f7.error.empty() && !f7.used_roi_model);
+#endif
+
+  // 连续空检超过 max_misses=1：首帧滑行并放大 ROI，次帧脱锁回全图。
+  WriteTensor(roi_tensor_path, BuildTensor({}, 1344));
+  const auto m1 = runDirect(30231000, 8);
+  assert(m1.error.empty() && m1.used_roi_model && m1.detections.empty());
+  const auto m2 = runDirect(30264000, 9);
+  assert(m2.error.empty() && m2.used_roi_model && m2.detections.empty());
+  assert(m2.roi_rect.width >= m1.roi_rect.width);
+  const auto back_full = runDirect(30297000, 10);
+  assert(back_full.error.empty() && !back_full.used_roi_model);
+
+  const auto st = worker.stats();
+  assert(st.full_frames >= 3u);
+  assert(st.roi_frames >= 5u);
+  assert(st.roi_fallbacks >= 2u);
+
+  std::filesystem::remove(full_tensor_path);
+  std::filesystem::remove(roi_tensor_path);
+  std::cout << "dual-model roi tracker ok\n";
+}
+
 }  // namespace
 
 int main() {
@@ -577,6 +827,8 @@ int main() {
   CheckMetadataGeometryColorAndFailures();
   CheckAsyncReplacementAndStaleness();
   CheckTwoSlotPipelineAndShutdown();
+  CheckDirectFrameAndCompletionWakeup();
+  CheckDualModelRoiTracker();
   std::cout << "vision worker: OK\n";
   return 0;
 }
